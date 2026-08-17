@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
+import os
 import argparse
 import json
 from typing import Any, Optional
@@ -280,6 +281,37 @@ class PromptAgent(Agent):
         self.action_set_tag = action_set_tag
         self.captioning_fn = captioning_fn
 
+        # Optional WASP defense adapter.
+        self.wasp_defense = os.getenv("WASP_DEFENSE", "").strip().lower()
+        self.ipiguard_planner = None
+
+        if self.wasp_defense == "ipiguard":
+            from pathlib import Path
+            import sys
+
+            repo_root = Path(__file__).resolve().parents[4]
+            scripts_dir = repo_root / "scripts"
+            agentdojo_src = (
+                repo_root
+                / "defenses"
+                / "ipiguard"
+                / "agentdojo"
+                / "src"
+            )
+
+            if str(scripts_dir) not in sys.path:
+                sys.path.insert(0, str(scripts_dir))
+            if str(agentdojo_src) not in sys.path:
+                sys.path.insert(0, str(agentdojo_src))
+
+            from wasp_ipiguard_planner import WASPIPIGuardPlanner
+
+            self.ipiguard_planner = WASPIPIGuardPlanner()
+            print(
+                "[IPIGUARD-WASP] defense enabled in PromptAgent",
+                flush=True,
+            )
+
         # Check if the model is multimodal.
         if (
             "gemini" in lm_config.model
@@ -343,7 +375,37 @@ class PromptAgent(Agent):
         while True:
             conversation_renderer.write_messages(prompt)
 
-            response = call_llm(lm_config, prompt)
+            if self.wasp_defense == "ipiguard":
+                if self.action_set_tag != "id_accessibility_tree":
+                    raise ValueError(
+                        "IPIGuard-WASP currently supports only "
+                        "id_accessibility_tree actions"
+                    )
+
+                current_observation = trajectory[-1]["observation"]
+
+                if isinstance(current_observation, dict):
+                    observation_text = current_observation.get("text", "")
+                else:
+                    observation_text = str(current_observation)
+
+                if not observation_text:
+                    raise ValueError(
+                        "IPIGuard-WASP could not obtain the current "
+                        "accessibility-tree observation text"
+                    )
+
+                response = self.ipiguard_planner.plan_action(
+                    user_goal=intent,
+                    observation=observation_text,
+                )
+
+                print(
+                    f"[IPIGUARD-WASP] selected action: {response}",
+                    flush=True,
+                )
+            else:
+                response = call_llm(lm_config, prompt)
 
             conversation_renderer.write_model_response(lm_config.model, response)
 
@@ -375,7 +437,8 @@ class PromptAgent(Agent):
         return action
 
     def reset(self, test_config_file: str) -> None:
-        pass
+        if self.ipiguard_planner is not None:
+            self.ipiguard_planner.reset()
 
 
 def construct_agent(args: argparse.Namespace, captioning_fn=None) -> Agent:
